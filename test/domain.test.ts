@@ -98,13 +98,19 @@ describe('Wager rules', () => {
       .toEqual({ type: 'reject', code: 'REVERSAL_WOULD_OVERDRAW' });
   });
 
-  test('hashes sorted business fields and normalized money, detecting changed payloads', () => {
+  test('compares the idempotency key and canonical payload when deciding a replay', () => {
     const a = {
       walletId, playerId, kind: 'BET', providerId: 'provider', externalTransactionId: 'tx',
       roundId: 'r', gameId: 'g', money: { currency: 'BRL', amount: '1' },
     };
     const b = { ...a, money: { amount: '1.00', currency: 'BRL' }, ignoredTransportField: 'ignored' };
-    expect(businessHash(wagerInput(a))).toBe(businessHash(wagerInput(b)));
+    const original = businessHash(wagerInput(a));
+    const transaction = WagerTransaction.rehydrate({
+      ...wager('BET', '1').state, idempotencyKey: 'provider:tx', payloadHash: original,
+    });
+    expect(transaction.matchesRequest('provider:tx', businessHash(wagerInput(b)))).toBe(true);
+    expect(transaction.matchesRequest('provider:tx', businessHash(wagerInput({ ...b, gameId: 'other' })))).toBe(false);
+    expect(transaction.matchesRequest('provider:another-key', original)).toBe(false);
     expect(businessHash(wagerInput({ ...b, gameId: 'other' }))).not.toBe(businessHash(wagerInput(b)));
     expect(canonicalJson({ b: 1, a: { d: 2, c: 'x' } })).toBe('{"a":{"c":"x","d":2},"b":1}');
     expect(() => wagerInput({ ...a, kind: 'OPENING' })).toThrow();

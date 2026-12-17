@@ -75,8 +75,8 @@ export class WagerTransaction {
     return this.current.kind !== 'LOSS';
   }
 
-  matchesPayload(hash: string): boolean {
-    return this.current.payloadHash === hash;
+  matchesRequest(key: string, hash: string): boolean {
+    return this.current.idempotencyKey === key && this.current.payloadHash === hash;
   }
 
   markPendingReference(): void {

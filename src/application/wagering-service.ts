@@ -181,8 +181,7 @@ export class WageringService {
     const conflicts = await tx.findCollisions(provider, external, key);
     if (!conflicts.length) return undefined;
     const existing = conflicts[0];
-    if (conflicts.length !== 1 || !existing || existing.transaction.state.idempotencyKey !== key ||
-        !existing.transaction.matchesPayload(hash)) {
+    if (conflicts.length !== 1 || !existing || !existing.transaction.matchesRequest(key, hash)) {
       const message = conflict === 'INBOX_CONFLICT'
         ? 'Message ID reused with a different idempotency key'
         : 'Idempotency key or provider transaction already used';
