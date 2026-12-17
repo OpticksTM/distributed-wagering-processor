@@ -19,42 +19,32 @@ export function createSqsClient(config: Config): SQSClient {
   });
 }
 
-interface QueueUrls {
-  readonly request: string;
-  readonly deadLetter: string;
-  readonly events: string;
-}
-
 export class SqsTransport {
-  private resolved?: QueueUrls;
+  private readonly queueUrls = new Map<string, string>();
 
   constructor(readonly client: SQSClient, private readonly config: Config) {}
 
-  async queues(): Promise<QueueUrls> {
-    if (this.resolved) return this.resolved;
-    const url = async (name: string) => {
-      const response = await this.client.send(new GetQueueUrlCommand({ QueueName: name }),
-        { abortSignal: AbortSignal.timeout(3000) });
-      if (!response.QueueUrl) throw new Error('SQS returned no queue URL');
-      return response.QueueUrl;
-    };
-    const [request, deadLetter, events] = await Promise.all([
-      url(this.config.requestQueue), url(this.config.deadLetterQueue), url(this.config.eventsQueue),
-    ]);
-    this.resolved = { request, deadLetter, events };
-    return this.resolved;
+  private async queueUrl(name: string): Promise<string> {
+    const cached = this.queueUrls.get(name);
+    if (cached) return cached;
+    const response = await this.client.send(new GetQueueUrlCommand({ QueueName: name }),
+      { abortSignal: AbortSignal.timeout(3000) });
+    if (!response.QueueUrl) throw new Error('SQS returned no queue URL');
+    this.queueUrls.set(name, response.QueueUrl);
+    return response.QueueUrl;
   }
 
   async ping(): Promise<void> {
-    const urls = await this.queues();
-    await Promise.all(Object.values(urls).map(QueueUrl => this.client.send(
-      new GetQueueAttributesCommand({ QueueUrl, AttributeNames: ['QueueArn'] }),
-      { abortSignal: AbortSignal.timeout(3000) },
-    )));
+    const names = [this.config.requestQueue, this.config.deadLetterQueue, this.config.eventsQueue];
+    await Promise.all(names.map(async name => {
+      const QueueUrl = await this.queueUrl(name);
+      await this.client.send(new GetQueueAttributesCommand({ QueueUrl, AttributeNames: ['QueueArn'] }),
+        { abortSignal: AbortSignal.timeout(3000) });
+    }));
   }
 
   async dlqDepth(): Promise<number> {
-    const { deadLetter } = await this.queues();
+    const deadLetter = await this.queueUrl(this.config.deadLetterQueue);
     const result = await this.client.send(new GetQueueAttributesCommand({
       QueueUrl: deadLetter, AttributeNames: ['ApproximateNumberOfMessages'],
     }), { abortSignal: AbortSignal.timeout(3000) });
@@ -62,7 +52,7 @@ export class SqsTransport {
   }
 
   async receive(): Promise<Message[]> {
-    const { request } = await this.queues();
+    const request = await this.queueUrl(this.config.requestQueue);
     const response = await this.client.send(new ReceiveMessageCommand({
       QueueUrl: request, WaitTimeSeconds: this.config.sqsWaitSeconds,
       VisibilityTimeout: this.config.sqsVisibilitySeconds, MaxNumberOfMessages: 1,
@@ -72,20 +62,20 @@ export class SqsTransport {
   }
 
   async acknowledge(message: Message): Promise<void> {
-    const { request } = await this.queues();
+    const request = await this.queueUrl(this.config.requestQueue);
     await this.client.send(new DeleteMessageCommand({ QueueUrl: request, ReceiptHandle: message.ReceiptHandle }),
       { abortSignal: AbortSignal.timeout(5000) });
   }
 
   async retry(message: Message, seconds: number): Promise<void> {
-    const { request } = await this.queues();
+    const request = await this.queueUrl(this.config.requestQueue);
     await this.client.send(new ChangeMessageVisibilityCommand({
       QueueUrl: request, ReceiptHandle: message.ReceiptHandle, VisibilityTimeout: seconds,
     }), { abortSignal: AbortSignal.timeout(5000) });
   }
 
   async deadLetter(message: Message, code: string): Promise<void> {
-    const { deadLetter } = await this.queues();
+    const deadLetter = await this.queueUrl(this.config.deadLetterQueue);
     const messageId = message.MessageId ?? message.Body ?? '';
     const digest = createHash('sha256').update(messageId).digest('hex');
     await this.client.send(new SendMessageCommand({
@@ -97,7 +87,7 @@ export class SqsTransport {
   }
 
   async publish(event: EventEnvelope): Promise<void> {
-    const { events } = await this.queues();
+    const events = await this.queueUrl(this.config.eventsQueue);
     await this.client.send(new SendMessageCommand({
       QueueUrl: events, MessageGroupId: event.aggregateId, MessageDeduplicationId: event.eventId,
       MessageBody: JSON.stringify(event),

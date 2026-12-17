@@ -57,7 +57,7 @@ bun run start
 
 A API escuta em `http://127.0.0.1:3000`. O PostgreSQL e o LocalStack usam as portas locais `15432` e `14566`. Se alterar essas portas no Compose, ajuste `DATABASE_URL` e `SQS_ENDPOINT` nos comandos do Bun.
 
-`bun run migration:down` reverte a versão inicial e remove as tabelas do serviço, inclusive seus dados.
+`bun run migration:down` reverte apenas a última migration aplicada. Reverter a migration inicial remove as tabelas do serviço e seus dados.
 
 </details>
 
@@ -74,7 +74,7 @@ A demonstração cria duas carteiras fictícias no banco local e mostra o débit
 
 ## Testar
 
-A execução local validou **17 testes**, incluindo testes unitários e integração com PostgreSQL e SQS no LocalStack.
+A execução local validou **20 testes**, incluindo testes unitários e integração com PostgreSQL e SQS no LocalStack.
 
 | Cenário | Resultado verificado |
 | --- | --- |
@@ -83,7 +83,7 @@ A execução local validou **17 testes**, incluindo testes unitários e integra�
 | Três instâncias disputando saldo | Consistência na mesma carteira e progresso em carteiras distintas. |
 | Reversão recebida antes da aposta | Liquidação pelo worker quando a referência chega e rejeição por TTL quando ela expira. |
 | Falha entre o commit e o ACK | Reentrega sem débito duplicado e publicação dos eventos pendentes. |
-| Falhas de infraestrutura | Rollback atômico, retries, recuperação da outbox e envio à DLQ. |
+| Falhas de infraestrutura | Rollback atômico, retries, consumo durante falha da fila de eventos, recuperação da outbox e envio à DLQ. |
 
 ```sh
 docker compose up -d --wait

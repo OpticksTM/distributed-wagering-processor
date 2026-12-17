@@ -1,7 +1,8 @@
 import type { EventEnvelope } from '../domain/events';
+import type { InboxMessage } from '../domain/messages';
 import type { MoneyProps } from '../domain/money';
 import type { FailureCode, Status, Wallet, WalletLedgerEntry, WagerTransaction } from '../domain/wagering';
-import type { IncomingMessage, Trace } from './contracts';
+import type { Trace } from './contracts';
 
 export interface WagerResult {
   readonly transactionId: string;
@@ -48,8 +49,8 @@ export interface WageringTransaction {
   findByExternal(providerId: string, externalId: string): Promise<StoredWager | undefined>;
   alreadyReversed(referenceId: string, kind: 'REFUND' | 'ROLLBACK'): Promise<boolean>;
   saveOutcome(transaction: WagerTransaction, result: WagerResult, attempts: number, nextAttemptAt?: Date): Promise<void>;
-  reserveInbox(message: IncomingMessage, hash: string): Promise<'new' | 'duplicate' | 'conflict'>;
-  completeInbox(message: IncomingMessage, at: Date): Promise<void>;
+  reserveInbox(message: InboxMessage): Promise<'new' | 'duplicate' | 'conflict'>;
+  completeInbox(message: InboxMessage): Promise<void>;
   enqueue(event: EventEnvelope): Promise<void>;
 }
 

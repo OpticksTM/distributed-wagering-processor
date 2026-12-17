@@ -4,6 +4,7 @@ import {
   WagerTransactionRejected, WalletBalanceChanged,
 } from '../domain/events';
 import { Money } from '../domain/money';
+import { InboxMessage } from '../domain/messages';
 import {
   decideWager, Wallet, WalletLedgerEntry, WagerTransaction, type WagerDecision,
 } from '../domain/wagering';
@@ -66,11 +67,15 @@ export class WageringService {
     const payloadHash = businessHash(input);
     try {
       const outcome = await this.store.transaction(async tx => {
-        const inbox = message
-          ? await tx.reserveInbox(message, payloadHash)
-          : 'new';
+        const delivery = message
+          ? InboxMessage.receive({ ...message, payloadHash, receivedAt: new Date() })
+          : undefined;
+        const inbox = delivery ? await tx.reserveInbox(delivery) : 'new';
         if (inbox === 'conflict') throw new ApplicationError('INBOX_CONFLICT', 'Message ID reused with different content');
-        const existing = await this.replay(tx, input.providerId, input.externalTransactionId, idempotencyKey, payloadHash);
+        const existing = await this.replay(
+          tx, input.providerId, input.externalTransactionId, idempotencyKey, payloadHash,
+          inbox === 'duplicate' ? 'INBOX_CONFLICT' : 'CONFLICT',
+        );
         let result: ProcessingResult;
         if (existing) {
           result = { result: existing, replay: true, inboxDuplicate: inbox === 'duplicate' };
@@ -96,7 +101,10 @@ export class WageringService {
             result = { result: raced, replay: true, inboxDuplicate: false };
           }
         }
-        if (message && inbox === 'new') await tx.completeInbox(message, new Date());
+        if (delivery && inbox === 'new') {
+          delivery.markProcessed(new Date());
+          await tx.completeInbox(delivery);
+        }
         return result;
       });
       if (outcome.inboxDuplicate) this.telemetry.duplicate('inbox');
@@ -166,13 +174,19 @@ export class WageringService {
     return result;
   }
 
-  private async replay(tx: WageringTransaction, provider: string, external: string, key: string, hash: string) {
+  private async replay(
+    tx: WageringTransaction, provider: string, external: string, key: string, hash: string,
+    conflict: 'CONFLICT' | 'INBOX_CONFLICT' = 'CONFLICT',
+  ) {
     const conflicts = await tx.findCollisions(provider, external, key);
     if (!conflicts.length) return undefined;
     const existing = conflicts[0];
     if (conflicts.length !== 1 || !existing || existing.transaction.state.idempotencyKey !== key ||
         !existing.transaction.matchesPayload(hash)) {
-      throw new ApplicationError('CONFLICT', 'Idempotency key or provider transaction already used');
+      const message = conflict === 'INBOX_CONFLICT'
+        ? 'Message ID reused with a different idempotency key'
+        : 'Idempotency key or provider transaction already used';
+      throw new ApplicationError(conflict, message);
     }
     if (!existing.receipt) throw new Error('Committed wager is missing its original response');
     return existing.receipt;

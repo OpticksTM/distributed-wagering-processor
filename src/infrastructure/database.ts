@@ -3,6 +3,7 @@ import { MikroORM } from '@mikro-orm/postgresql';
 import { Migrator } from '@mikro-orm/migrations';
 import type { Config } from './config';
 import { Migration20261216000100 } from './migrations/Migration20261216000100';
+import { Migration20261217000100 } from './migrations/Migration20261217000100';
 
 export class WalletRow {
   declare id: string;
@@ -42,7 +43,7 @@ export function openDatabase(config: Config) {
     },
     extensions: [Migrator],
     migrations: {
-      migrationsList: [Migration20261216000100],
+      migrationsList: [Migration20261216000100, Migration20261217000100],
       transactional: true,
       allOrNothing: true,
     },

@@ -1,10 +1,10 @@
 import type { EntityManager } from '@mikro-orm/postgresql';
 import type { EventEnvelope } from '../domain/events';
+import { InboxMessage, OutboxMessage } from '../domain/messages';
 import { Money } from '../domain/money';
 import {
   Wallet, WalletLedgerEntry, WagerTransaction, type Direction, type FailureCode, type Kind, type Status,
 } from '../domain/wagering';
-import type { IncomingMessage } from '../application/contracts';
 import type {
   DueReference, LedgerPage, Reconciliation, StoredWager, Telemetry,
   WageringStore, WageringTransaction, WagerResult,
@@ -56,6 +56,7 @@ interface OutboxRow {
   id: string;
   payload: EventEnvelope;
   attempts: number;
+  next_attempt_at: string;
 }
 
 function asWallet(row: WalletRow): Wallet {
@@ -217,28 +218,38 @@ class PostgresTransaction implements WageringTransaction {
     if (updated.length !== 1) throw new Error('Wager state change was not persisted');
   }
 
-  async reserveInbox(message: IncomingMessage, hash: string): Promise<'new' | 'duplicate' | 'conflict'> {
-    const { consumerName, messageId } = message;
+  async reserveInbox(message: InboxMessage): Promise<'new' | 'duplicate' | 'conflict'> {
+    const { consumerName, messageId, payloadHash, receivedAt } = message.state;
     const rows = await this.rows<{ message_id: string }>(
-      `INSERT INTO inbox (consumer_name, message_id, payload_hash) VALUES (?, ?, ?)
-       ON CONFLICT (consumer_name, message_id) DO NOTHING RETURNING message_id`, [consumerName, messageId, hash],
+      `INSERT INTO inbox (consumer_name, message_id, payload_hash, received_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT (consumer_name, message_id) DO NOTHING RETURNING message_id`,
+      [consumerName, messageId, payloadHash, receivedAt],
     );
     if (rows.length) return 'new';
-    const [row] = await this.rows<{ payload_hash: string; processed_at: string | null }>(
-      'SELECT payload_hash, processed_at FROM inbox WHERE consumer_name = ? AND message_id = ?', [consumerName, messageId],
+    const [row] = await this.rows<{ payload_hash: string; received_at: string; processed_at: string | null }>(
+      'SELECT payload_hash, received_at, processed_at FROM inbox WHERE consumer_name = ? AND message_id = ?',
+      [consumerName, messageId],
     );
-    return row?.payload_hash === hash && row.processed_at ? 'duplicate' : 'conflict';
+    if (!row) throw new Error('Conflicting inbox message disappeared');
+    const existing = InboxMessage.rehydrate({
+      consumerName, messageId, payloadHash: row.payload_hash, receivedAt: new Date(row.received_at),
+      processedAt: row.processed_at ? new Date(row.processed_at) : undefined,
+    });
+    return existing.matchesPayload(payloadHash) && existing.isProcessed() ? 'duplicate' : 'conflict';
   }
 
-  async completeInbox(message: IncomingMessage, at: Date): Promise<void> {
+  async completeInbox(message: InboxMessage): Promise<void> {
+    const { consumerName, messageId, processedAt } = message.state;
+    if (!processedAt) throw new Error('Cannot complete an unprocessed inbox message');
     await this.rows('UPDATE inbox SET processed_at = ? WHERE consumer_name = ? AND message_id = ?',
-      [at, message.consumerName, message.messageId]);
+      [processedAt, consumerName, messageId]);
   }
 
   async enqueue(event: EventEnvelope): Promise<void> {
+    const { attempts } = OutboxMessage.enqueue(event).state;
     await this.rows(
-      'INSERT INTO outbox (id, aggregate_id, event_type, payload, occurred_at) VALUES (?, ?, ?, ?::jsonb, ?)',
-      [event.eventId, event.aggregateId, event.eventType, JSON.stringify(event), event.occurredAt],
+      'INSERT INTO outbox (id, aggregate_id, event_type, payload, occurred_at, attempts) VALUES (?, ?, ?, ?::jsonb, ?, ?)',
+      [event.eventId, event.aggregateId, event.eventType, JSON.stringify(event), event.occurredAt, attempts],
     );
   }
 }
@@ -323,7 +334,7 @@ export class PostgresStore implements WageringStore {
   async relayOne(publish: (event: EventEnvelope) => Promise<void>): Promise<'idle' | 'published' | 'retry'> {
     return this.transaction(async tx => {
       const [row] = await tx.rows<OutboxRow>(
-        `SELECT o.id, o.payload, o.attempts FROM outbox o
+        `SELECT o.id, o.payload, o.attempts, o.next_attempt_at FROM outbox o
           WHERE o.published_at IS NULL AND o.next_attempt_at <= clock_timestamp()
             AND NOT EXISTS (
               SELECT 1 FROM outbox p WHERE p.aggregate_id = o.aggregate_id
@@ -332,15 +343,20 @@ export class PostgresStore implements WageringStore {
           ORDER BY o.next_attempt_at, o.position LIMIT 1 FOR UPDATE OF o SKIP LOCKED`,
       );
       if (!row) return 'idle';
+      const message = OutboxMessage.rehydrate({
+        event: row.payload, attempts: row.attempts, nextAttemptAt: new Date(row.next_attempt_at),
+      });
       try {
-        await publish(row.payload);
+        await publish(message.state.event);
       } catch {
-        const delaySeconds = Math.min(300, 2 ** Math.min(row.attempts, 9));
-        await tx.rows('UPDATE outbox SET attempts = attempts + 1, next_attempt_at = clock_timestamp() + ? * interval \'1 second\' WHERE id = ?',
-          [delaySeconds, row.id]);
+        const nextAttemptAt = message.scheduleRetry(new Date());
+        await tx.rows('UPDATE outbox SET attempts = ?, next_attempt_at = ? WHERE id = ?',
+          [message.state.attempts, nextAttemptAt, row.id]);
         return 'retry';
       }
-      await tx.rows('UPDATE outbox SET attempts = attempts + 1, published_at = clock_timestamp() WHERE id = ?', [row.id]);
+      message.markPublished(new Date());
+      await tx.rows('UPDATE outbox SET attempts = ?, published_at = ? WHERE id = ?',
+        [message.state.attempts, message.state.publishedAt, row.id]);
       return 'published';
     });
   }

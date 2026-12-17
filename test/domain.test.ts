@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { businessHash, canonicalJson, wagerInput } from '../src/application/contracts';
+import { InboxMessage, OutboxMessage } from '../src/domain/messages';
 import { Money } from '../src/domain/money';
 import { decideWager, Wallet, WalletLedgerEntry, WagerTransaction, type Kind } from '../src/domain/wagering';
 
@@ -107,5 +108,38 @@ describe('Wager rules', () => {
     expect(businessHash(wagerInput({ ...b, gameId: 'other' }))).not.toBe(businessHash(wagerInput(b)));
     expect(canonicalJson({ b: 1, a: { d: 2, c: 'x' } })).toBe('{"a":{"c":"x","d":2},"b":1}');
     expect(() => wagerInput({ ...a, kind: 'OPENING' })).toThrow();
+  });
+});
+
+describe('Inbox and outbox lifecycle', () => {
+  test('an inbox message is completed once and preserves its payload hash', () => {
+    const message = InboxMessage.receive({
+      consumerName: 'wager-transactions', messageId: 'delivery-1', payloadHash: 'abc', receivedAt: at,
+    });
+    expect(message.matchesPayload('abc')).toBe(true);
+    expect(message.matchesPayload('different')).toBe(false);
+    expect(message.isProcessed()).toBe(false);
+    message.markProcessed(at);
+    const restored = InboxMessage.rehydrate(message.state);
+    expect(restored.isProcessed()).toBe(true);
+    expect(() => restored.markProcessed(at)).toThrow();
+  });
+
+  test('an outbox retry preserves the event ID and increases its delay until publication', () => {
+    const event = {
+      eventId: 'event-1', aggregateId: walletId, eventType: 'WalletBalanceChanged',
+      version: 1, correlationId: 'trace-1', occurredAt: at.toISOString(), data: {},
+    };
+    const message = OutboxMessage.enqueue(event);
+    const firstRetry = message.scheduleRetry(at);
+    expect(firstRetry.getTime() - at.getTime()).toBe(1000);
+    const restored = OutboxMessage.rehydrate(message.state);
+    const secondRetry = restored.scheduleRetry(firstRetry);
+    expect(secondRetry.getTime() - firstRetry.getTime()).toBe(2000);
+    restored.markPublished(secondRetry);
+    expect(restored.state.attempts).toBe(3);
+    expect(restored.state.event.eventId).toBe('event-1');
+    expect(restored.state.publishedAt).toEqual(secondRetry);
+    expect(() => restored.scheduleRetry(secondRetry)).toThrow();
   });
 });

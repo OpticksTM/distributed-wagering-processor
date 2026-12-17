@@ -118,7 +118,7 @@ beforeAll(async () => {
   database = await openDatabase(readConfig(childEnv));
   const migrator = database.getMigrator();
   await migrator.up();
-  await migrator.down();
+  await migrator.down({ to: 0 });
   const [check] = await database.em.fork().execute<Array<{ exists: boolean }>>(
     "SELECT to_regclass('public.wallets') IS NOT NULL AS exists",
   );
@@ -221,12 +221,12 @@ async function consistent(wallet: WalletResponse, amount: string, entries: numbe
   expect(reply.data.checkedEntries).toBe(entries);
 }
 
-async function send(input: Input, messageId = randomUUID()) {
+async function send(input: Input, messageId = randomUUID(), idempotencyKey = key(input)) {
   await client.send(new SendMessageCommand({
     QueueUrl: requestQueue, MessageGroupId: input.walletId, MessageDeduplicationId: randomUUID(),
     MessageBody: JSON.stringify({
       messageId, type: 'WagerTransactionRequested', occurredAt: new Date().toISOString(),
-      data: { ...input, idempotencyKey: key(input) },
+      data: { ...input, idempotencyKey },
     }),
   }));
   return messageId;
@@ -410,7 +410,14 @@ test('SQL constraints preserve uniqueness, ledger immutability, non-negative bal
 test('loss, initial zero balance, currency conflict and rollback overdraw leave the ledger consistent', async () => {
   const wallet = await openWallet('0.00');
   const win = wager(wallet, '20.00', { kind: 'WIN' });
-  expect((await submit(win)).status).toBe(201);
+  const winResult = await submit(win);
+  expect(winResult.status).toBe(201);
+  await expect(database.em.fork().execute(
+    `INSERT INTO wallet_ledger (id, wallet_id, transaction_id, currency, direction, amount,
+                                balance_before, balance_after, wallet_version, created_at)
+     VALUES (?, ?, ?, 'BRL', 'CREDIT', 1.00, 0.00, 1.00, 1, clock_timestamp())`,
+    [randomUUID(), wallet.id, winResult.data.transactionId],
+  )).rejects.toThrow('Ledger entry version must advance');
   expect((await submit(wager(wallet, '0.00', { kind: 'LOSS' }))).status).toBe(201);
   expect((await submit(wager(wallet, '10.00'))).status).toBe(201);
   const wrong = wager(wallet, '1.00', { money: { amount: '1.00', currency: 'USD' } });
@@ -484,9 +491,9 @@ test('a worker killed after commit recovers SQS ack and unpublished events throu
   }
 }, 55000);
 
-test('the relay persists backoff while the event queue is unavailable and publishes after it returns', async () => {
+test('event queue failure leaves SQS input running and publishes committed outbox events after recovery', async () => {
   const wallet = await openWallet('10.00');
-  expect((await submit(wager(wallet, '1.00'))).status).toBe(201);
+  const input = wager(wallet, '1.00');
   const queueName = 'wager-relay-retry-' + tag + '.fifo';
   const worker = await start(true, { SQS_EVENTS_QUEUE: queueName });
   let retryQueue: string | undefined;
@@ -501,6 +508,8 @@ test('the relay persists backoff while the event queue is unavailable and publis
     return row;
   };
   try {
+    await send(input);
+    await until(() => lookup(input), reply => reply.data.status === 'PROCESSED');
     await until(counts, row => row?.pending === '4' && row.retries === '1');
     expect((await http(worker.url, '/health/ready')).status).toBe(503);
     retryQueue = await createQueue(queueName);
@@ -544,6 +553,28 @@ test('transient PostgreSQL lock conflict retries SQS and a malformed message end
     expect(await stop(worker.child)).toBe(0);
   }
 }, 35000);
+
+test('a reused SQS message ID with a different business key goes to DLQ without a second debit', async () => {
+  const wallet = await openWallet();
+  const input = wager(wallet, '5.00');
+  const worker = await start(true);
+  try {
+    const messageId = await send(input);
+    await until(() => lookup(input), reply => reply.data.status === 'PROCESSED');
+    await send(input, messageId, 'changed-key-' + messageId);
+    const delivery = await until(async () => {
+      const result = await client.send(new ReceiveMessageCommand({
+        QueueUrl: dlq, MaxNumberOfMessages: 1, WaitTimeSeconds: 1, MessageAttributeNames: ['All'],
+      }));
+      return result.Messages?.[0];
+    }, message => message?.Body?.includes(messageId) === true);
+    expect(delivery?.MessageAttributes?.failureCode?.StringValue).toBe('INBOX_CONFLICT');
+    await client.send(new DeleteMessageCommand({ QueueUrl: dlq, ReceiptHandle: delivery?.ReceiptHandle }));
+    await consistent(wallet, '95.00', 2);
+  } finally {
+    expect(await stop(worker.child)).toBe(0);
+  }
+}, 30000);
 
 test('SQS redrives a delivery that repeatedly dies without acknowledging', async () => {
   const deadQueue = await createQueue('wager-native-dlq-' + tag + '.fifo');
