@@ -1,0 +1,72 @@
+name: jungle-wagering
+
+x-app: &app
+  build: .
+  profiles: [app]
+  environment:
+    DATABASE_URL: postgresql://wager:wager@postgres:5432/wager
+    SQS_ENDPOINT: http://localstack:4566
+    HOST: 0.0.0.0
+  depends_on:
+    postgres:
+      condition: service_healthy
+    localstack:
+      condition: service_healthy
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: wager
+      POSTGRES_PASSWORD: wager
+      POSTGRES_DB: wager
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U wager -d wager"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  localstack:
+    image: localstack/localstack:4.12.0
+    environment:
+      SERVICES: sqs
+      SQS_ENDPOINT_STRATEGY: dynamic
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "127.0.0.1:${LOCALSTACK_PORT:-14566}:4566"
+    volumes:
+      - ./docker/init-sqs.sh:/etc/localstack/init/ready.d/10-sqs.sh:ro
+    healthcheck:
+      test: [CMD-SHELL, "awslocal sqs get-queue-url --queue-name wager-events.fifo >/dev/null"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  migrate:
+    <<: *app
+    command: ["bun", "run", "migration:up"]
+
+  app:
+    <<: *app
+    ports:
+      - "127.0.0.1::3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, bun, -e, "const r = await fetch('http://127.0.0.1:3000/health/ready'); if (!r.ok) process.exit(1)"]
+      interval: 3s
+      timeout: 5s
+      retries: 15
+    stop_grace_period: 45s
+
+volumes:
+  postgres:
